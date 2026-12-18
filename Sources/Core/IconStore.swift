@@ -210,16 +210,20 @@ final class IconStore {
         try writeRawFile(iconPath, data: iconPNG)
         log("wrote \(webclipID).webclip/icon.png (\(iconPNG.count)B)")
 
-        // 2. Info.plist → direct app launch
+        // 2. Info.plist → direct app launch.
+        //
+        // Only `ApplicationBundleIdentifier` launches the real app. The `URL` key
+        // MUST be absent entirely: if it exists (even "https://mundo.local") iOS
+        // treats the icon as a web bookmark, opens Safari instead of the app and
+        // the user sees the app as a "reference/shortcut" rather than the app.
         let info: [String: Any] = [
             "ApplicationBundleIdentifier": cleanID,
-            "Title": cleanTitle,
+            "IsAppClip": false,
             "FullScreen": true,
-            "ClassicMode": false,
+            "ContentMode": "UIWebClipContentModeRecommended",
+            "Title": cleanTitle,
             "IconIsPrecomposed": true,
-            "IconIsScreenShotBased": false,
             "RemovalDisallowed": false,
-            "URL": "https://mundo.local",
         ]
         guard let infoData = try? PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0) else {
             throw IconStoreError.io("could not encode WebClip Info.plist")
@@ -252,6 +256,52 @@ final class IconStore {
         try saveRecords(records)
         saveThumbnail(iconPNG, webclipID: webclipID)
         return record
+    }
+
+    /// Repairs WebClips created by older builds (≤ 1.2.0) that carried a `URL`
+    /// key. That key turns the themed icon into a web bookmark — tapping it opens
+    /// Safari instead of the app. We rewrite the Info.plist in place without the
+    /// URL (and with the app-launch keys) so the existing icon starts opening the
+    /// real app after the next SpringBoard refresh.
+    func migrateWebClipPlists(log: (String) -> Void) throws -> [String] {
+        let records = try readRecords()
+        guard !records.isEmpty else { return [] }
+        try Hotd0g.grant(libraryRoot)
+        var fixed: [String] = []
+        for rec in records {
+            let infoPath = "\(webClipsDir)/\(rec.webclipID).webclip/Info.plist"
+            guard let data = (try? Hotd0g.readOptional(infoPath)) ?? nil,
+                  let dict = (try? PropertyListSerialization.propertyList(
+                      from: data, options: [], format: nil)) as? [String: Any]
+            else { continue }
+
+            let bundleMatches = (dict["ApplicationBundleIdentifier"] as? String) == rec.bundleID
+            let looksLegacy = dict["URL"] != nil
+                || dict["ClassicMode"] != nil
+                || dict["IconIsScreenShotBased"] != nil
+                || (dict["IsAppClip"] as? Bool) != false
+                || (dict["ContentMode"] as? String) != "UIWebClipContentModeRecommended"
+                || (dict["FullScreen"] as? Bool) != true
+                || (dict["IconIsPrecomposed"] as? Bool) != true
+            guard looksLegacy || !bundleMatches else { continue }
+
+            let title = (dict["Title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? rec.title
+            let info: [String: Any] = [
+                "ApplicationBundleIdentifier": rec.bundleID,
+                "IsAppClip": false,
+                "FullScreen": true,
+                "ContentMode": "UIWebClipContentModeRecommended",
+                "Title": title,
+                "IconIsPrecomposed": true,
+                "RemovalDisallowed": false,
+            ]
+            guard let encoded = try? PropertyListSerialization.data(
+                fromPropertyList: info, format: .binary, options: 0) else { continue }
+            try writeRawFile(infoPath, data: encoded)
+            fixed.append(rec.bundleID)
+            log("migrated \(rec.webclipID).webclip/Info.plist (removed URL key)")
+        }
+        return fixed
     }
 
     // MARK: - Restore Single / All
@@ -689,7 +739,8 @@ final class IconStoreModel: ObservableObject {
         guard !busy else { return }
         let collector = LineCollector(tag: "repair")
         let fixed: [String] = await Task.detached(priority: .userInitiated) { () -> [String] in
-            (try? IconStore.shared.repairIfNeeded(log: { collector.add($0) })) ?? []
+            _ = try? IconStore.shared.migrateWebClipPlists(log: { collector.add($0) })
+            return (try? IconStore.shared.repairIfNeeded(log: { collector.add($0) })) ?? []
         }.value
         if !fixed.isEmpty {
             repairedBundleIDs = fixed

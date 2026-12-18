@@ -273,6 +273,11 @@ struct HomeView: View {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
                             withAnimation { restoredToast = false }
                         }
+                        // The Home Screen only shows the original icon again after a
+                        // SpringBoard refresh — offer it right away.
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            showRespring = true
+                        }
                     }
                 }
             }

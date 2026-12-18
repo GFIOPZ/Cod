@@ -293,6 +293,7 @@ struct IconEditorView: View {
                             restoredOK = true
                             resultAlert = AlertInfo(title: T("editor.restore.success.title"),
                                                     message: T("editor.restore.success.msg"))
+                            pendingRespring = true
                         }
                     }
                 } label: {

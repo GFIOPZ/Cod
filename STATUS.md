@@ -1,8 +1,24 @@
-# STATUS — MUNDO+ (v1.2.0 · build 4)
+# STATUS — MUNDO+ (v1.3.0 · build 5)
 
 ## الوضع الحالي
 - المشروع كامل (SwiftUI، iOS 16+، XcodeGen) + GitHub Actions يبني IPA و TIPA تلقائياً.
 - لا يوجد Xcode في بيئة العمل → البناء يتم عبر GitHub Actions.
+
+## v1.3.0 (هذا الإصدار) — الأيقونة تفتح التطبيق نفسه مو رابط/إشارة مرجعية
+- المشكلة: المستخدم يشوف الأيقونة كأنها «إشارة مرجعية» (bookmark) — الضغط عليها يفتح Safari/رابط مو التطبيق.
+- السبب: `IconStore.apply` كان يكتب مفتاح `"URL": "https://mundo.local"` في `Info.plist` مال الـ WebClip.
+  وجود `URL` يخلّي iOS يعامل الـ WebClip كإشارة مرجعية ويستعمل الرابط بدل `ApplicationBundleIdentifier`.
+- الحل:
+  - `apply` صار يكتب الـ WebClip بنفس طريقة Cowabunga Lite / Samae:
+    `ApplicationBundleIdentifier` + `IsAppClip=false` + `FullScreen=true` +
+    `ContentMode=UIWebClipContentModeRecommended` + `Title` + `IconIsPrecomposed=true` + `RemovalDisallowed=false`
+    **وبدون أي مفتاح `URL`**.
+  - `IconStore.migrateWebClipPlists`: يصلّح الـ WebClips القديمة (من نسخ ≤ 1.2.0) — يقرأ Info.plist
+    ويشيل منه `URL`/`ClassicMode`/`IconIsScreenShotBased` ويكتب المفاتيح الصحيحة فوقها بنفس المكان.
+    يشتغل تلقائياً من `IconStoreModel.runRepairIfNeeded` (مع فتح التطبيق / الرجوع للواجهة).
+  - `IconEditorView`: بعد «استعادة الأيقونة الأصلية» صار يطلع زر «تحديث الشاشة الآن» (pendingRespring).
+  - خيار الاستعادة موجود أصلاً: زر «استعادة» لكل أيقونة في الرئيسية + «استعادة الكل» + زر في المحرر.
+- الإصدار: MARKETING_VERSION 1.3.0 / CURRENT_PROJECT_VERSION 5.
 
 ## v1.1.0 — ترقية التصميم + الثيمات
 - طبقة تصميم جديدة `Sources/UI/GlassKit.swift`: خلفية ألوان متحركة (AmbientBackground)، ألواح زجاج شفاف مع
