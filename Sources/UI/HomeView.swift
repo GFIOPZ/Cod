@@ -12,6 +12,7 @@ import SwiftUI
 struct HomeView: View {
     @EnvironmentObject private var lang: LanguageStore
     @EnvironmentObject private var settings: SettingsStore
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var store = IconStoreModel()
     @State private var showPicker = false
     @State private var editingApp: HomeScreenApp?
@@ -25,6 +26,7 @@ struct HomeView: View {
                 VStack(spacing: 16) {
                     header
                     backupCard
+                    if !store.repairedBundleIDs.isEmpty { repairCard }
                     if !store.records.isEmpty { themedSection }
                     appsSection
                 }
@@ -37,6 +39,14 @@ struct HomeView: View {
             if store.busy { BusyOverlay(title: store.busyTitle) }
         }
         .task { await store.refreshApps() }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                Task { await store.runRepairIfNeeded() }
+            }
+        }
+        .onChange(of: showRespring) { showing in
+            if !showing { store.dismissRepairNotice() }
+        }
         .sheet(isPresented: $showPicker) {
             IconFlowView(store: store)
                 .environmentObject(lang)
@@ -182,6 +192,53 @@ struct HomeView: View {
                         .background(Capsule().fill(MTheme.green))
                 }
                 .buttonStyle(.plain)
+            }
+        }
+    }
+
+    // MARK: Repair notice
+
+    private var repairCard: some View {
+        MCard(padding: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    ZStack {
+                        Circle().fill(MTheme.green.opacity(0.16)).frame(width: 42, height: 42)
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .foregroundStyle(MTheme.green)
+                            .font(.system(size: 18, weight: .semibold))
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(T("home.repair.title"))
+                            .font(.system(size: 14, weight: .semibold, design: .rounded))
+                            .foregroundStyle(MTheme.textPrimary)
+                        Text(store.repairedBundleIDs
+                            .map { AppCatalog.name(for: $0, lang: lang.code) }
+                            .joined(separator: " · "))
+                            .font(.system(size: 12, weight: .medium, design: .rounded))
+                            .foregroundStyle(MTheme.textSecondary)
+                            .lineLimit(2)
+                    }
+                }
+                Text(T("home.repair.desc"))
+                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .foregroundStyle(MTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 10) {
+                    Button {
+                        settings.tapFeedback()
+                        showRespring = true
+                    } label: {
+                        Text(T("home.repair.respring"))
+                    }
+                    .buttonStyle(MPrimaryButtonStyle())
+                    Button {
+                        store.dismissRepairNotice()
+                    } label: {
+                        Text(T("common.ok"))
+                    }
+                    .buttonStyle(MSecondaryButtonStyle())
+                }
             }
         }
     }

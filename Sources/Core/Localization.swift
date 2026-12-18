@@ -119,6 +119,11 @@ enum ArabicStrings {
         "home.busy.restore": "جاري الاستعادة…",
         "home.busy.backup": "جاري أخذ النسخة…",
 
+        // Self-heal notice (an original icon came back)
+        "home.repair.title": "رجعت أيقونة أصلية — صلّحناها",
+        "home.repair.desc": "لما يتحدّث التطبيق من آب ستور، iOS يرجّع أيقونته الأصلية لآخر صفحة. رجّعنا صورتك بمكانها، بس لازم تحدّث الشاشة حتى يثبت التغيير.",
+        "home.repair.respring": "تحديث الشاشة",
+
         // Editor
         "editor.title": "أيقونة جديدة",
         "editor.image": "الصورة",
@@ -277,6 +282,11 @@ enum EnglishStrings {
         "home.restored": "Restored",
         "home.busy.restore": "Restoring…",
         "home.busy.backup": "Taking a backup…",
+
+        // Self-heal notice (an original icon came back)
+        "home.repair.title": "An original icon came back — fixed",
+        "home.repair.desc": "When an app updates from the App Store, iOS puts its original icon back on the last page. We moved your custom icon back into place — refresh the Home Screen to lock it in.",
+        "home.repair.respring": "Refresh now",
 
         // Editor
         "editor.title": "New icon",

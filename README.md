@@ -14,13 +14,21 @@
 - **الإعدادات**: الصورة الافتراضية + الاسم الافتراضي للأيقونة، واختيار اللغة (العربية / English)، والاهتزاز.
 - **حول**: اسم المطور `hassany` ووصف التطبيق والإصدار.
 
-## البناء (GitHub Actions → IPA / TIPA)
+## البناء (GitHub Actions → IPA غير موقّع)
 
-المستودع يحتوي على `.github/workflows/build.yml` يبني تلقائياً عند كل Push على `main`:
+المستودع يحتوي على `.github/workflows/build.yml` يبني تلقائياً عند كل Push على `main` (أو من تبويب Actions → Run workflow):
 
-1. ارفع المشروع إلى GitHub.
-2. انتظر انتهاء الـ Actions، ثم نزّل ملف `MUNDOPlus-1.0.0.ipa` و `MUNDOPlus-1.0.0.tipa` من قسم Artifacts.
-3. أو أنشئ Tag مثل `v1.0.0` ليُنشر الملفان في Releases.
+1. ارفع المشروع إلى GitHub (المستودع لازم يكون **عام / Public** حتى تشتغل دقائق macOS مجاناً).
+2. بعد ما يخلص البناء، الـ workflow ينشر الإصدار بنفسه في صفحة **Releases** باسم `latest` مع رابط تنزيل مباشر للملفات (ملفات `.ipa` حقيقية، مو zip):
+
+   - `https://github.com/<USER>/<REPO>/releases/download/latest/MUNDOPlus-unsigned.ipa`
+   - `https://github.com/<USER>/<REPO>/releases/download/latest/MUNDOPlus.tipa`
+
+3. نفس الروابط تظهر بملخّص آخر خطوة بالـ Action (Summary).
+
+الـ IPA غير موقّع (فقط توقيع ad-hoc حتى يبقى الملف صالح) — نزّله ووقّعه بشهادتك في **ESign / Feather / Sideloadly** ثم ثبّته.
+
+> ملاحظة: قسم Artifacts في GitHub يحوّل أي مخرَج إلى zip دائماً — فاستخدم رابط **Releases** أعلاه لتنزيل `.ipa` مباشرة.
 
 ## التثبيت
 

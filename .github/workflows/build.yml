@@ -5,8 +5,6 @@ on:
     branches: [main]
     tags:
       - "v*"
-  pull_request:
-    branches: [main]
   workflow_dispatch:
     inputs:
       ref:
@@ -18,7 +16,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: build-ipa-${{ github.event.pull_request.number || github.ref }}
+  group: build-ipa-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -26,8 +24,11 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 30
     env:
-      REF: ${{ github.event.release.tag_name || inputs.ref || github.ref }}
-      TAG: ${{ github.event.release.tag_name || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
+      REF: ${{ inputs.ref || github.ref }}
+      # اسم الإصدار الثابتة لأصول صفحة Releases (رابط التنزيل ما يتغيّر)
+      IPA_ASSET: MUNDOPlus-unsigned.ipa
+      TIPA_ASSET: MUNDOPlus.tipa
+
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
@@ -44,61 +45,140 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate
 
-      - name: Build IPA
+      - name: Build unsigned IPA + TIPA
         id: build
+        shell: bash
         run: |
-          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Info.plist 2>/dev/null || echo "")
-          if [[ -z "$VERSION" || "$VERSION" == *'$('* ]]; then
-            VERSION=$(grep -m1 'MARKETING_VERSION:' project.yml | awk '{print $2}' | tr -d '"')
-          fi
+          set -euo pipefail
+
+          read_setting() {
+            grep -m1 -E "^[[:space:]]*$1:" project.yml \
+              | sed -E "s/^[^:]+:[[:space:]]*//; s/[\"']//g; s/[[:space:]]+$//"
+          }
+          VERSION="$(read_setting MARKETING_VERSION)"
+          BUILD_NO="$(read_setting CURRENT_PROJECT_VERSION)"
           VERSION="${VERSION:-1.0.0}"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          BUILD_NO="${BUILD_NO:-1}"
+          echo "MUNDO+ version ${VERSION} (build ${BUILD_NO})"
 
-          xcodebuild -project MUNDOPlus.xcodeproj -scheme MUNDOPlus \
-            -configuration Release -sdk iphoneos ARCHS=arm64 \
-            CODE_SIGNING_ALLOWED=NO \
-            CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/build" build
+          xcodebuild \
+            -project MUNDOPlus.xcodeproj \
+            -scheme MUNDOPlus \
+            -configuration Release \
+            -sdk iphoneos \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/build" \
+            build
 
+          APP="$RUNNER_TEMP/build/MUNDOPlus.app"
+          [ -d "$APP" ]                     || { echo "::error::MUNDOPlus.app was not produced"; exit 1; }
+          [ -f "$APP/Info.plist" ]          || { echo "::error::Info.plist missing from the app bundle"; exit 1; }
+          [ -f "$APP/MUNDOPlus" ]           || { echo "::error::executable MUNDOPlus missing"; exit 1; }
+          file "$APP/MUNDOPlus" | grep -q "Mach-O" || { echo "::error::binary is not a Mach-O executable"; exit 1; }
+          chmod 755 "$APP/MUNDOPlus"
+
+          # شبكة أمان: المفاتيح الأساسية اللي تحتاجها أدوات التثبيت (ESign/Feather)
+          PB=/usr/libexec/PlistBuddy
+          $PB -c "Print :MinimumOSVersion" "$APP/Info.plist" >/dev/null 2>&1 \
+            || $PB -c "Add :MinimumOSVersion string 16.0" "$APP/Info.plist"
+          $PB -c "Print :CFBundleSupportedPlatforms" "$APP/Info.plist" >/dev/null 2>&1 \
+            || { $PB -c "Add :CFBundleSupportedPlatforms array" "$APP/Info.plist"; \
+                 $PB -c "Add :CFBundleSupportedPlatforms:0 string iPhoneOS" "$APP/Info.plist"; }
+          $PB -c "Print :UIDeviceFamily" "$APP/Info.plist" >/dev/null 2>&1 \
+            || { $PB -c "Add :UIDeviceFamily array" "$APP/Info.plist"; \
+                 $PB -c "Add :UIDeviceFamily:0 integer 1" "$APP/Info.plist"; \
+                 $PB -c "Add :UIDeviceFamily:1 integer 2" "$APP/Info.plist"; }
+          $PB -c "Print :CFBundleIconName" "$APP/Info.plist" >/dev/null 2>&1 \
+            || $PB -c "Add :CFBundleIconName string AppIcon" "$APP/Info.plist"
+
+          # ------------------------------------------------------------------
+          # 1) Unsigned IPA (لم يُوقَّع بشهادة — فقط توقيع ad-hoc بـ ldid حتى
+          #    يبقى الملف Mach-O صالح وتقدر ESign/Feather تعيد توقيعه)
+          # ------------------------------------------------------------------
+          rm -rf "$RUNNER_TEMP/ipa" "$RUNNER_TEMP/$IPA_ASSET"
           mkdir -p "$RUNNER_TEMP/ipa/Payload"
-          cp -R "$RUNNER_TEMP/build/MUNDOPlus.app" "$RUNNER_TEMP/ipa/Payload/"
-          IPA_PATH="$RUNNER_TEMP/MUNDOPlus_${VERSION}.ipa"
-          (cd "$RUNNER_TEMP/ipa" && zip -qr "$IPA_PATH" Payload)
-          echo "ipa=$IPA_PATH" >> "$GITHUB_OUTPUT"
+          cp -R "$APP" "$RUNNER_TEMP/ipa/Payload/"
+          ldid -S "$RUNNER_TEMP/ipa/Payload/MUNDOPlus.app/MUNDOPlus"
 
-          # TrollStore .tipa: ldid pseudo-signs the no-sandbox entitlements onto
-          # the main binary so MUNDO+ can write SpringBoard's IconState.plist
-          # directly on iOS, without the XPC helper. TrollStore keeps them.
-          mkdir -p "$RUNNER_TEMP/tipa/Payload"
-          cp -R "$RUNNER_TEMP/build/MUNDOPlus.app" "$RUNNER_TEMP/tipa/Payload/"
-          ldid -SMUNDOPlus.tipa.entitlements "$RUNNER_TEMP/tipa/Payload/MUNDOPlus.app/MUNDOPlus"
-          if ! ldid -e "$RUNNER_TEMP/tipa/Payload/MUNDOPlus.app/MUNDOPlus" | grep -q 'no-sandbox'; then
-            echo "tipa is missing the no-sandbox entitlement" >&2; exit 1
+          # zip -X = بدون __MACOSX / خصائص ملفات (سبب شائع لرسالة «بيانات غير صحيحة»
+          # عند تركيب IPA مبني على macOS)
+          ( cd "$RUNNER_TEMP/ipa" && zip -qry -X "$RUNNER_TEMP/$IPA_ASSET" Payload )
+
+          # فحص سلامة الأرشيف والبنية قبل النشر
+          unzip -tq "$RUNNER_TEMP/$IPA_ASSET" > /dev/null
+          unzip -l "$RUNNER_TEMP/$IPA_ASSET" | grep -q "Payload/MUNDOPlus.app/Info.plist" \
+            || { echo "::error::IPA structure is wrong (Payload/MUNDOPlus.app/Info.plist missing)"; exit 1; }
+          unzip -l "$RUNNER_TEMP/$IPA_ASSET" | grep -q "Payload/MUNDOPlus.app/MUNDOPlus" \
+            || { echo "::error::IPA structure is wrong (executable missing)"; exit 1; }
+          if unzip -l "$RUNNER_TEMP/$IPA_ASSET" | grep -q "__MACOSX"; then
+            echo "::error::IPA contains __MACOSX entries"; exit 1
           fi
-          TIPA_PATH="$RUNNER_TEMP/MUNDOPlus_${VERSION}.tipa"
-          (cd "$RUNNER_TEMP/tipa" && zip -qr "$TIPA_PATH" Payload)
-          echo "tipa=$TIPA_PATH" >> "$GITHUB_OUTPUT"
 
-      - name: Upload IPA artifact
+          # ------------------------------------------------------------------
+          # 2) TrollStore .tipa (نفس التطبيق + صلاحيات no-sandbox)
+          # ------------------------------------------------------------------
+          rm -rf "$RUNNER_TEMP/tipa" "$RUNNER_TEMP/$TIPA_ASSET"
+          mkdir -p "$RUNNER_TEMP/tipa/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/tipa/Payload/"
+          ldid -SMUNDOPlus.tipa.entitlements "$RUNNER_TEMP/tipa/Payload/MUNDOPlus.app/MUNDOPlus"
+          ldid -e "$RUNNER_TEMP/tipa/Payload/MUNDOPlus.app/MUNDOPlus" | grep -q "no-sandbox" \
+            || { echo "::error::tipa is missing the no-sandbox entitlement"; exit 1; }
+          ( cd "$RUNNER_TEMP/tipa" && zip -qry -X "$RUNNER_TEMP/$TIPA_ASSET" Payload )
+          unzip -tq "$RUNNER_TEMP/$TIPA_ASSET" > /dev/null
+
+          echo "version=$VERSION"        >> "$GITHUB_OUTPUT"
+          echo "build_no=$BUILD_NO"      >> "$GITHUB_OUTPUT"
+          echo "ipa=$RUNNER_TEMP/$IPA_ASSET"   >> "$GITHUB_OUTPUT"
+          echo "tipa=$RUNNER_TEMP/$TIPA_ASSET" >> "$GITHUB_OUTPUT"
+
+      - name: Publish direct IPA download (Release assets)
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ steps.build.outputs.version }}
+          BUILD_NO: ${{ steps.build.outputs.build_no }}
+          IPA: ${{ steps.build.outputs.ipa }}
+          TIPA: ${{ steps.build.outputs.tipa }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="latest"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$IPA" "$TIPA" --clobber
+          else
+            gh release create "$TAG" "$IPA" "$TIPA" \
+              --title "MUNDO+ · أحدث نسخة (Unsigned IPA)" \
+              --notes "تنزيل مباشر: MUNDOPlus-unsigned.ipa (غير موقّع، تحتاج توقيعه بـ ESign/Feather) + MUNDOPlus.tipa (TrollStore)."
+          fi
+
+          IPA_URL="https://github.com/${REPO}/releases/download/${TAG}/${IPA_ASSET}"
+          TIPA_URL="https://github.com/${REPO}/releases/download/${TAG}/${TIPA_ASSET}"
+
+          {
+            echo "## ✅ MUNDO+ ${VERSION} (build ${BUILD_NO})"
+            echo ""
+            echo "### 📥 تنزيل مباشر — ملف IPA (بدون فكّ ضغط):"
+            echo ""
+            echo "**${IPA_URL}**"
+            echo ""
+            echo "- TrollStore (.tipa): ${TIPA_URL}"
+            echo "- صفحة الإصدارات: https://github.com/${REPO}/releases/tag/${TAG}"
+            echo ""
+            echo "الـ IPA غير موقّع — نزّله ووقّعه بشهادتك في ESign / Feather ثم ثبّته."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "DIRECT_IPA=${IPA_URL}" >> "$GITHUB_OUTPUT"
+          echo "IPA_URL=${IPA_URL}"
+
+      - name: Upload backup artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MUNDOPlus-${{ steps.build.outputs.version }}
+          name: MUNDOPlus-backup-${{ steps.build.outputs.version }}
           path: |
             ${{ steps.build.outputs.ipa }}
             ${{ steps.build.outputs.tipa }}
           if-no-files-found: error
-          retention-days: 30
-
-      - name: Publish release assets
-        if: env.TAG != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          IPA: ${{ steps.build.outputs.ipa }}
-          TIPA: ${{ steps.build.outputs.tipa }}
-        run: |
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --verify-tag \
-              --title "MUNDO+ $TAG" --notes "MUNDO+ $TAG"
-          fi
-          assets=("$IPA")
-          [[ -n "${TIPA:-}" && -f "$TIPA" ]] && assets+=("$TIPA")
-          gh release upload "$TAG" "${assets[@]}" --clobber
+          retention-days: 14

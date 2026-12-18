@@ -149,13 +149,15 @@ final class IconStore {
         func collect(_ value: Any?) {
             if let str = value as? String {
                 // Skip WebClip 32-hex IDs; keep standard reverse-DNS bundle IDs.
-                if str.contains("."), seen.insert(str).inserted {
+                let looksLikeBundle = str.contains(".") && !str.contains(" ")
+                    && !str.contains("/") && !str.contains(":")
+                if looksLikeBundle, seen.insert(str).inserted {
                     found.append(str)
                 }
             } else if let arr = value as? [Any] {
                 for item in arr { collect(item) }
             } else if let d = value as? [String: Any] {
-                if let sub = d["iconLists"] { collect(sub) }
+                for value in d.values { collect(value) }
             }
         }
 
@@ -362,58 +364,91 @@ final class IconStore {
 
     // MARK: - IconState.plist Helpers
 
+    /// Replaces `oldID` with `newID` anywhere in the layout (pages, folders, dock,
+    /// any nested dict — including field names we don't know about on newer iOS
+    /// builds) and collapses duplicates, so exactly one icon is left behind.
     private func swapInIconState(from oldID: String, to newID: String,
                                  appendIfMissing: Bool, log: (String) -> Void) throws -> Bool {
         var swappedPrimary = false
         for (path, _, layout) in try layouts() {
             var dict = layout
-
             var replaced = false
-            if let bar = dict["buttonBar"] {
-                dict["buttonBar"] = replaceValue(bar, from: oldID, to: newID, replaced: &replaced)
+            if let updated = replaceValue(dict, from: oldID, to: newID, replaced: &replaced) as? [String: Any] {
+                dict = updated
             }
-            if let lists = dict["iconLists"] {
-                dict["iconLists"] = replaceValue(lists, from: oldID, to: newID, replaced: &replaced)
+            if replaced {
+                dict = dedupeIdentifier(dict, id: newID) as? [String: Any] ?? dict
+            } else if appendIfMissing && !containsIdentifier(dict, id: newID) {
+                appendIdentifier(newID, into: &dict)
             }
-
-            if !replaced && appendIfMissing && !containsIdentifier(dict, id: newID) {
-                var pages = (dict["iconLists"] as? [Any]) ?? []
-                if var lastPage = pages.last as? [Any] {
-                    lastPage.append(newID)
-                    pages[pages.count - 1] = lastPage
-                } else {
-                    pages.append([newID])
-                }
-                dict["iconLists"] = pages
-            }
-
-            guard let encoded = try? PropertyListSerialization.data(fromPropertyList: dict, format: .binary, options: 0) else {
-                throw IconStoreError.io("could not encode \((path as NSString).lastPathComponent)")
-            }
-            try writeRawFile(path, data: encoded)
-            try verifyOnDisk(path, expected: encoded)
+            try writeLayout(dict, to: path)
             if path == iconStatePath { swappedPrimary = replaced }
         }
         return swappedPrimary
+    }
+
+    /// SpringBoard re-adds an app's own icon to the last page whenever it thinks
+    /// the app has no icon on the Home Screen — most often right after the app is
+    /// updated from the App Store, or after SpringBoard rebuilds its layout.
+    ///
+    /// `apply` patches the layout only once, so instead of trusting it we re-check
+    /// on every launch / foreground and put the custom icon back where the original
+    /// reappeared. Returns the bundle IDs that had to be fixed.
+    func repairIfNeeded(log: (String) -> Void) throws -> [String] {
+        let records = try readRecords().filter { $0.hideOriginal }
+        guard !records.isEmpty else { return [] }
+        try Hotd0g.grant(libraryRoot)
+
+        var fixed: [String] = []
+        var updates: [(path: String, dict: [String: Any])] = []
+
+        for (path, _, layout) in try layouts() {
+            var dict = layout
+            var changed = false
+
+            for rec in records {
+                let hasOriginal = containsIdentifier(dict, id: rec.bundleID)
+                let hasCustom = containsIdentifier(dict, id: rec.webclipID)
+
+                if hasOriginal {
+                    if hasCustom {
+                        dict = removeValue(dict, target: rec.bundleID) as? [String: Any] ?? dict
+                        log("dropped re-added original \(rec.bundleID)")
+                    } else {
+                        var replaced = false
+                        if let updated = replaceValue(dict, from: rec.bundleID, to: rec.webclipID, replaced: &replaced) as? [String: Any] {
+                            dict = updated
+                        }
+                        log("swapped re-added \(rec.bundleID) → \(rec.webclipID) (replaced=\(replaced))")
+                    }
+                    changed = true
+                    if !fixed.contains(rec.bundleID) { fixed.append(rec.bundleID) }
+                }
+                // A custom icon the user pulled off the Home Screen on purpose is
+                // left alone — we only fix what the system put back.
+                if countIdentifier(dict, id: rec.webclipID) > 1 {
+                    dict = dedupeIdentifier(dict, id: rec.webclipID) as? [String: Any] ?? dict
+                    log("collapsed duplicate icons for \(rec.webclipID)")
+                    changed = true
+                    if !fixed.contains(rec.bundleID) { fixed.append(rec.bundleID) }
+                }
+            }
+
+            if changed { updates.append((path: path, dict: dict)) }
+        }
+
+        for update in updates {
+            try writeLayout(update.dict, to: update.path)
+        }
+        return fixed
     }
 
     private func appendToIconStateIfAbsent(_ newID: String, log: (String) -> Void) throws -> Bool {
         for (path, _, layout) in try layouts() {
             var dict = layout
             if containsIdentifier(dict, id: newID) { continue }
-            var pages = (dict["iconLists"] as? [Any]) ?? []
-            if var lastPage = pages.last as? [Any] {
-                lastPage.append(newID)
-                pages[pages.count - 1] = lastPage
-            } else {
-                pages.append([newID])
-            }
-            dict["iconLists"] = pages
-            guard let encoded = try? PropertyListSerialization.data(fromPropertyList: dict, format: .binary, options: 0) else {
-                throw IconStoreError.io("could not encode \((path as NSString).lastPathComponent)")
-            }
-            try writeRawFile(path, data: encoded)
-            try verifyOnDisk(path, expected: encoded)
+            appendIdentifier(newID, into: &dict)
+            try writeLayout(dict, to: path)
         }
         return true
     }
@@ -421,17 +456,34 @@ final class IconStore {
     private func removeFromIconState(_ targetID: String, log: (String) -> Void) throws {
         for (path, _, layout) in try layouts() {
             var dict = layout
-            if let bar = dict["buttonBar"] {
-                dict["buttonBar"] = removeValue(bar, target: targetID)
-            }
-            if let lists = dict["iconLists"] {
-                dict["iconLists"] = removeValue(lists, target: targetID)
-            }
-            let encoded = try PropertyListSerialization.data(fromPropertyList: dict, format: .binary, options: 0)
-            try writeRawFile(path, data: encoded)
-            try verifyOnDisk(path, expected: encoded)
+            dict = removeValue(dict, target: targetID) as? [String: Any] ?? dict
+            try writeLayout(dict, to: path)
         }
     }
+
+    private func writeLayout(_ dict: [String: Any], to path: String) throws {
+        guard let encoded = try? PropertyListSerialization.data(fromPropertyList: dict, format: .binary, options: 0) else {
+            throw IconStoreError.io("could not encode \((path as NSString).lastPathComponent)")
+        }
+        try writeRawFile(path, data: encoded)
+        try verifyOnDisk(path, expected: encoded)
+    }
+
+    /// Appends an icon to the last page that actually holds icons.
+    private func appendIdentifier(_ id: String, into dict: inout [String: Any]) {
+        var pages = (dict["iconLists"] as? [Any]) ?? []
+        var index = pages.count - 1
+        while index > 0, let page = pages[index] as? [Any], page.isEmpty { index -= 1 }
+        if index >= 0, var page = pages[index] as? [Any] {
+            page.append(id)
+            pages[index] = page
+        } else {
+            pages.append([id])
+        }
+        dict["iconLists"] = pages
+    }
+
+    // MARK: - Layout tree helpers (format-agnostic: strings, arrays, dicts)
 
     private func replaceValue(_ value: Any, from oldID: String, to newID: String, replaced: inout Bool) -> Any {
         if let str = value as? String {
@@ -444,9 +496,15 @@ final class IconStore {
         if let arr = value as? [Any] {
             return arr.map { replaceValue($0, from: oldID, to: newID, replaced: &replaced) }
         }
-        if var d = value as? [String: Any], let sub = d["iconLists"] {
-            d["iconLists"] = replaceValue(sub, from: oldID, to: newID, replaced: &replaced)
-            return d
+        if let d = value as? [String: Any] {
+            var out: [String: Any] = [:]
+            out.reserveCapacity(d.count)
+            for (key, sub) in d {
+                let newKey = (key == oldID && d[newID] == nil) ? newID : key
+                if newKey != key { replaced = true }
+                out[newKey] = replaceValue(sub, from: oldID, to: newID, replaced: &replaced)
+            }
+            return out
         }
         return value
     }
@@ -455,12 +513,43 @@ final class IconStore {
         if let arr = value as? [Any] {
             return arr.compactMap { item -> Any? in
                 if let str = item as? String, str == target { return nil }
+                if let d = item as? [String: Any], d["iconLists"] == nil, containsIdentifier(d, id: target) {
+                    return nil
+                }
                 return removeValue(item, target: target)
             }
         }
-        if var d = value as? [String: Any], let sub = d["iconLists"] {
-            d["iconLists"] = removeValue(sub, target: target)
-            return d
+        if let d = value as? [String: Any] {
+            var out: [String: Any] = [:]
+            for (key, sub) in d {
+                if key == target { continue }
+                out[key] = removeValue(sub, target: target)
+            }
+            return out
+        }
+        return value
+    }
+
+    private func dedupeIdentifier(_ value: Any, id: String) -> Any {
+        if let arr = value as? [Any] {
+            var seen = false
+            var out: [Any] = []
+            out.reserveCapacity(arr.count)
+            for item in arr {
+                if let str = item as? String, str == id {
+                    if seen { continue }
+                    seen = true
+                    out.append(item)
+                } else {
+                    out.append(dedupeIdentifier(item, id: id))
+                }
+            }
+            return out
+        }
+        if let d = value as? [String: Any] {
+            var out: [String: Any] = [:]
+            for (key, sub) in d { out[key] = dedupeIdentifier(sub, id: id) }
+            return out
         }
         return value
     }
@@ -469,9 +558,17 @@ final class IconStore {
         if let str = value as? String { return str == id }
         if let arr = value as? [Any] { return arr.contains { containsIdentifier($0, id: id) } }
         if let d = value as? [String: Any] {
+            if d.keys.contains(id) { return true }
             return d.values.contains { containsIdentifier($0, id: id) }
         }
         return false
+    }
+
+    private func countIdentifier(_ value: Any, id: String) -> Int {
+        if let str = value as? String { return str == id ? 1 : 0 }
+        if let arr = value as? [Any] { return arr.reduce(0) { $0 + countIdentifier($1, id: id) } }
+        if let d = value as? [String: Any] { return d.values.reduce(0) { $0 + countIdentifier($1, id: id) } }
+        return 0
     }
 
     // MARK: - Low-level File Helpers
@@ -567,6 +664,7 @@ final class IconStoreModel: ObservableObject {
     @Published var alert: AlertInfo?
     @Published var offerRespring = false
     @Published var scanFailed = false
+    @Published var repairedBundleIDs: [String] = []
 
     var hasLayoutBackup: Bool { IconStore.shared.hasLayoutBackup }
     var backupDate: Date? { IconStore.shared.backupDate }
@@ -582,6 +680,24 @@ final class IconStoreModel: ObservableObject {
         homeApps = apps
         scanFailed = apps.isEmpty
         records = IconStore.shared.loadRecords()
+        await runRepairIfNeeded()
+    }
+
+    /// Self-heal: if iOS put an original app icon back on the Home Screen, swap our
+    /// custom icon in again and tell the UI so it can offer a Home Screen refresh.
+    func runRepairIfNeeded() async {
+        guard !busy else { return }
+        let collector = LineCollector(tag: "repair")
+        let fixed: [String] = await Task.detached(priority: .userInitiated) { () -> [String] in
+            (try? IconStore.shared.repairIfNeeded(log: { collector.add($0) })) ?? []
+        }.value
+        if !fixed.isEmpty {
+            repairedBundleIDs = fixed
+        }
+    }
+
+    func dismissRepairNotice() {
+        repairedBundleIDs = []
     }
 
     func manualBackup() async {
