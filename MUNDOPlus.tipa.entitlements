@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  TrollStore entitlements (pseudo-signed into the main binary with ldid).
+  TrollStore preserves these on install, so MUNDO+ can read/write SpringBoard
+  files directly without going through hotd0g's XPC helper.
+
+  - no-sandbox: removes the sandbox so /var/mobile/Library is writable while
+    keeping the app's own data container (so it still launches on iOS 16+).
+  - platform-application: required for a GUI app to talk to backboardd /
+    frontboard after leaving the sandbox.
+  - exception.files / file-read-data / open-by-id: full-disk read-write fallback.
+  - iokit-user-client-class: platform-application tightens IOKit; GUI rendering
+    needs IOSurface / IOMobileFramebuffer / AGXDevice user clients.
+-->
+<plist version="1.0">
+<dict>
+	<key>com.apple.private.security.no-sandbox</key>
+	<true/>
+	<key>platform-application</key>
+	<true/>
+
+	<key>com.apple.security.exception.files.absolute-path.read-write</key>
+	<array>
+		<string>/</string>
+	</array>
+	<key>file-read-data</key>
+	<true/>
+	<key>com.apple.private.vfs.open-by-id</key>
+	<true/>
+
+	<key>com.apple.security.iokit-user-client-class</key>
+	<array>
+		<string>IOUserClient</string>
+		<string>IOSurfaceRootUserClient</string>
+		<string>IOMobileFramebufferUserClient</string>
+		<string>AGXDeviceUserClient</string>
+		<string>IOHDIXControllerUserClient</string>
+	</array>
+</dict>
+</plist>
